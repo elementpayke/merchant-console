@@ -3,9 +3,10 @@
    NOT generated from the design system.
 
    Shape of the card, top to bottom: lock URL (elementpay → elementpay.net),
-   merchant + amount, a radio list of methods (mobile money / bank /
-   stablecoin), the selected method's body, and the pay CTA. Same card in
-   every market — only the wallet chips, dial prefix and bank rail change.
+   merchant + amount, then the methods (mobile money / bank / stablecoin).
+   Choosing one opens that method's details, where the pay CTA lives. Same
+   card in every market — only the wallet chips, dial prefix and bank rail
+   change.
 
    What the payer can choose is still the backend's call: methods come from
    the link's `methods` catalog / `accepts`. The market registry only labels
@@ -14,10 +15,11 @@
 "use client";
 
 import React from "react";
+import { DM_Sans, JetBrains_Mono } from "next/font/google";
 import QRCode from "qrcode";
 import {
   BRAND, MARKETS, NETWORKS,
-  brandKeyForProvider, chainSrc, composeMsisdn, detectCountry, dialFor, flagSrc, market,
+  brandKeyForProvider, chainLockup, chainRadius, chainSrc, composeMsisdn, detectCountry, dialFor, flagSrc, market,
 } from "../lib/checkout-brand";
 
 const BASE =
@@ -44,8 +46,13 @@ const C = {
   ok: "#0f8a4d", okBg: "#e8f7ee",
   chip: "#f1f3f9",
 };
-const SANS = "var(--font-inter), Inter, system-ui, sans-serif";
-const MONO = "var(--font-inter), Inter, ui-monospace, SFMono-Regular, monospace";
+/* Hosted checkout uses the same faces as the reference deposit screen:
+   DM Sans for the page, JetBrains Mono for the address you copy. */
+const dmSans = DM_Sans({ subsets: ["latin"], weight: ["400", "500", "600", "700"], display: "swap" });
+const jetbrains = JetBrains_Mono({ subsets: ["latin"], weight: ["500"], display: "swap" });
+const SANS = dmSans.style.fontFamily;
+const MONO = dmSans.style.fontFamily;
+const ADDR = jetbrains.style.fontFamily;
 
 const TERMINAL = ["completed", "failed", "expired"];
 /* Rail keys match partner catalog / payment-methods: mobile_money | bank. */
@@ -53,7 +60,7 @@ const TAB_LABEL = { mobile_money: "Mobile money", bank: "Bank", stablecoin: "Sta
 const METHOD_META = {
   mobile_money: { title: "Mobile money", note: "Approve the prompt on your phone" },
   bank: { title: "Bank", note: "Send from your banking app" },
-  stablecoin: { title: "Stablecoin", note: "USDC · Stellar, Ethereum, Optimism" },
+  stablecoin: { title: "Stablecoin", note: "USDC" },
 };
 
 /* Failure copy keyed the way the design names them: a code, a plain reason,
@@ -191,6 +198,36 @@ const Field = ({ label, value, mono = true }) => {
   );
 };
 
+const CopyIcon = () => (
+  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+    <rect x="8" y="8" width="12" height="12" rx="2" />
+    <path d="M4 16V6a2 2 0 0 1 2-2h10" />
+  </svg>
+);
+
+const WalletLine = ({ value }) => {
+  const [copied, setCopied] = React.useState(false);
+  return (
+    <button
+      type="button"
+      onClick={() => {
+        try { navigator.clipboard.writeText(String(value)); } catch (e) {}
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1400);
+      }}
+      style={{
+        display: "flex", alignItems: "flex-start", justifyContent: "center", gap: 8,
+        width: "100%", padding: 0, border: 0, background: "transparent", cursor: "pointer",
+        fontFamily: ADDR, fontSize: 13, fontWeight: 500, lineHeight: 1.5, color: C.ink,
+        wordBreak: "break-all", textAlign: "center",
+      }}
+    >
+      <span>{value}</span>
+      <span style={{ flexShrink: 0, marginTop: 2, color: copied ? C.ok : C.faint }}>{copied ? "✓" : <CopyIcon />}</span>
+    </button>
+  );
+};
+
 const Check = ({ children }) => (
   <li style={{ display: "flex", gap: 8, alignItems: "flex-start", fontSize: 12.5, color: C.muted, lineHeight: 1.55 }}>
     <span style={{ color: C.ok, fontWeight: 600, flexShrink: 0 }}>✓</span>
@@ -198,7 +235,7 @@ const Check = ({ children }) => (
   </li>
 );
 
-export default function PayPage({ business, link }) {
+export default function PayPage({ business, link, embed, preview, initialData }) {
   const [state, setState] = React.useState({ phase: "loading" });
   const [tab, setTab] = React.useState(null);
   const [country, setCountry] = React.useState("");
@@ -206,6 +243,7 @@ export default function PayPage({ business, link }) {
   const [wallet, setWallet] = React.useState("");
   const [localPhone, setLocalPhone] = React.useState("");
   const [payerName, setPayerName] = React.useState("");
+  const [payerEmail, setPayerEmail] = React.useState("");
   const [netChain, setNetChain] = React.useState("");
   const [paying, setPaying] = React.useState(false);
   const [payError, setPayError] = React.useState("");
@@ -225,6 +263,10 @@ export default function PayPage({ business, link }) {
   const [flow, setFlow] = React.useState("methods");
 
   React.useEffect(() => {
+    if (initialData) {
+      setState({ phase: "ready", data: initialData });
+      return;
+    }
     let off = false;
     (async () => {
       try {
@@ -238,7 +280,7 @@ export default function PayPage({ business, link }) {
       }
     })();
     return () => { off = true; };
-  }, [business, link]);
+  }, [business, link, initialData]);
 
   const d = state.data || {};
   const cur = String(d.currency || "").toUpperCase();
@@ -327,8 +369,8 @@ export default function PayPage({ business, link }) {
     if (!Array.isArray(m.countries) || !m.countries.length) return true;
     return m.countries.some((c) => c.code === country);
   };
-  /* Stablecoin collect requires a USDC-denominated link (merchant net on Stellar). */
-  const stableOk = cur === "USDC" && accepts.indexOf("usdc_evm") >= 0;
+  /* Fiat links still quote a USDC amount when the profile accepts it. */
+  const stableOk = accepts.indexOf("usdc_evm") >= 0;
   const usable = (country ? catalog.filter(servesCountry) : catalog).filter((m) => {
     if (m.key === "stablecoin") return stableOk;
     return true;
@@ -373,12 +415,20 @@ export default function PayPage({ business, link }) {
   }, [state.phase]);
 
   const depositAddress = (session && session.deposit_address) || "";
+  const depositMemo = (session && session.deposit_memo) || "";
+  const depositChain = (session && session.source_chain) || (activeNet && activeNet.chain) || "";
+  /* Stellar QR includes the memo. A bare address scan would land without it. */
+  const qrText = !depositAddress
+    ? ""
+    : depositChain === "stellar" && depositMemo
+      ? "web+stellar:pay?" + new URLSearchParams({ destination: depositAddress, memo: String(depositMemo), memo_type: "text" }).toString()
+      : depositAddress;
   React.useEffect(() => {
-    if (!depositAddress) { setQr(""); return; }
+    if (!qrText) { setQr(""); return; }
     let off = false;
-    QRCode.toDataURL(depositAddress, { margin: 1, width: 320 }).then((u) => { if (!off) setQr(u); }).catch(() => {});
+    QRCode.toDataURL(qrText, { margin: 1, width: 360, errorCorrectionLevel: "M" }).then((u) => { if (!off) setQr(u); }).catch(() => {});
     return () => { off = true; };
-  }, [depositAddress]);
+  }, [qrText]);
 
   /* Providers from the partner catalog bucket for this country + rail. */
   React.useEffect(() => {
@@ -451,7 +501,7 @@ export default function PayPage({ business, link }) {
   /* Quote the chosen chain so the bridge fee is on screen before the payer
      commits. One call per selection — not seven at resolve. */
   React.useEffect(() => {
-    if (active !== "stablecoin" || !activeNet || session) return;
+    if (preview || active !== "stablecoin" || !activeNet || session) return;
     let off = false;
     setQuoting(true); setStableQuote(null);
     (async () => {
@@ -492,13 +542,21 @@ export default function PayPage({ business, link }) {
   }, [session && session.public_id, liveStatus]);
 
   const startPay = async (payload) => {
+    if (preview) { setPayError("This is a preview. Payers pay on the live link."); return null; }
     const name = String(payerName || "").trim();
     if (!name) { setPayError("Enter your name so the merchant can see who paid."); return null; }
+    const email = String(payerEmail || "").trim();
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      setPayError("Enter a valid email for your receipt, or leave it blank.");
+      return null;
+    }
     setPayError(""); setPaying(true);
     try {
+      const payer = { name: name };
+      if (email) payer.email = email;
       const res = await fetch(
         BASE + "/public/merchants/" + encodeURIComponent(business) + "/l/" + encodeURIComponent(link) + "/pay",
-        { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(Object.assign({ payer_name: name }, payload)) },
+        { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(Object.assign({ payer_name: name, payer: payer }, payload)) },
       );
       const body = await res.json().catch(() => null);
       if (!res.ok) { setPayError((body && body.message) || "The payment could not be started."); return null; }
@@ -533,17 +591,30 @@ export default function PayPage({ business, link }) {
   const reset = () => { setSession(null); setLiveStatus(""); setPayError(""); setFlow("methods"); };
 
   const customerNameField = (
-    <label style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-      <span style={{ fontSize: 11.5, fontWeight: 600, color: C.muted }}>Your name</span>
-      <input
-        type="text"
-        autoComplete="name"
-        placeholder="Jane Doe"
-        value={payerName}
-        onChange={(e) => { setPayerName(e.target.value); setPayError(""); }}
-        style={{ padding: "12px 12px", border: "1px solid " + C.line, borderRadius: 10, outline: "none", background: "#fbfcfe", fontFamily: "inherit", fontSize: 14.5, color: C.ink }}
-      />
-    </label>
+    <>
+      <label style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+        <span style={{ fontSize: 11.5, fontWeight: 600, color: C.muted }}>Your name</span>
+        <input
+          type="text"
+          autoComplete="name"
+          placeholder="Jane Doe"
+          value={payerName}
+          onChange={(e) => { setPayerName(e.target.value); setPayError(""); }}
+          style={{ padding: "12px 12px", border: "1px solid " + C.line, borderRadius: 10, outline: "none", background: "#fbfcfe", fontFamily: "inherit", fontSize: 14.5, color: C.ink }}
+        />
+      </label>
+      <label style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+        <span style={{ fontSize: 11.5, fontWeight: 600, color: C.muted }}>Email for receipt <span style={{ fontWeight: 500 }}>(optional)</span></span>
+        <input
+          type="email"
+          autoComplete="email"
+          placeholder="you@example.com"
+          value={payerEmail}
+          onChange={(e) => { setPayerEmail(e.target.value); setPayError(""); }}
+          style={{ padding: "12px 12px", border: "1px solid " + C.line, borderRadius: 10, outline: "none", background: "#fbfcfe", fontFamily: "inherit", fontSize: 14.5, color: C.ink }}
+        />
+      </label>
+    </>
   );
 
   /* The held rate has to expire — a bridge fee quoted ten minutes ago is not
@@ -574,9 +645,11 @@ export default function PayPage({ business, link }) {
   );
 
   const shell = (children, below = true) => (
-    <main style={{ minHeight: "100dvh", display: "grid", placeItems: "center", padding: "28px 16px", background: C.bg, fontFamily: SANS, color: C.ink }}>
+    <main style={embed
+      ? { display: "block", padding: "8px 8px 20px", background: C.bg, fontFamily: SANS, color: C.ink }
+      : { minHeight: "100dvh", display: "grid", placeItems: "center", padding: "28px 16px", background: C.bg, fontFamily: SANS, color: C.ink }}>
       <Motion />
-      <div style={{ width: "min(412px, 100%)" }}>
+      <div style={{ width: embed ? "100%" : "min(412px, 100%)" }}>
         <div style={{ borderRadius: 16, overflow: "hidden", boxShadow: "0 20px 60px -28px rgba(20,26,46,0.35)", background: C.card }}>
           <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "7px 12px", background: "#f2f3f8", borderBottom: "1px solid " + C.line }}>
             <span aria-hidden="true" style={{ fontSize: 9, color: C.faint }}>🔒</span>
@@ -624,9 +697,12 @@ export default function PayPage({ business, link }) {
       return mk && mk.bankRail ? ("Via " + mk.bankRail) : METHOD_META.bank.note;
     }
     if (k === "stablecoin") {
-      const names = (networks.length ? networks : NETWORKS.slice(0, 3)).map((n) => n.sub);
-      const uniq = names.filter((n, i) => names.indexOf(n) === i).slice(0, 3);
-      return "USDC · " + (uniq.length ? uniq.join(", ") : "Stellar, Ethereum, Optimism");
+      const names = networks.map((n) => n.sub).filter((n, i, a) => a.indexOf(n) === i);
+      if (names.length === 0) return "USDC";
+      if (names.length === 1) return "USDC on " + names[0];
+      if (names.length === 2) return "USDC on " + names[0] + " and " + names[1];
+      const shown = names.slice(0, 3).join(", ");
+      return "USDC on " + shown + (names.length > 3 ? " +" + (names.length - 3) : "");
     }
     return "";
   };
@@ -657,10 +733,29 @@ export default function PayPage({ business, link }) {
       );
     }
     if (id === "stablecoin") {
+      const shown = networks.slice(0, 4);
+      const extra = networks.length - shown.length;
       return (
-        <span style={{ display: "inline-flex", alignItems: "center" }}>
-          <span style={{ width: 22, height: 22, borderRadius: 999, background: "#fff center/contain no-repeat url(/tokens/token-usdc.svg)", boxShadow: "0 0 0 2px #fff" }} />
-          <span style={{ width: 16, height: 16, borderRadius: 4, marginLeft: 4, background: "center/contain no-repeat url(/chains/chain-stellar.svg)" }} />
+        <span style={{ display: "inline-flex", alignItems: "center", flexShrink: 0 }}>
+          <span aria-hidden="true" style={{ width: 28, height: 28, borderRadius: 999, background: "#fff center / 26px 26px no-repeat url(/tokens/token-usdc.svg)", boxShadow: "inset 0 0 0 1px rgba(20,26,46,0.08)", flexShrink: 0 }} />
+          {shown.map((n, i) => (
+            <img
+              key={n.chain}
+              src={chainSrc(n.chain)}
+              alt=""
+              width="22"
+              height="22"
+              style={{
+                display: "block", width: 22, height: 22, marginLeft: -8, borderRadius: chainRadius(n.chain),
+                boxShadow: "0 0 0 2px #fff", position: "relative", zIndex: shown.length - i, background: "#fff",
+              }}
+            />
+          ))}
+          {extra > 0 ? (
+            <span style={{ marginLeft: -6, minWidth: 22, height: 22, padding: "0 5px", boxSizing: "border-box", borderRadius: 999, background: C.chip, color: C.ink, boxShadow: "0 0 0 2px #fff", display: "grid", placeItems: "center", fontFamily: SANS, fontSize: 10, fontWeight: 600, letterSpacing: "-0.02em" }}>
+              +{extra}
+            </span>
+          ) : null}
         </span>
       );
     }
@@ -695,7 +790,11 @@ export default function PayPage({ business, link }) {
       <div style={{ padding: "30px 24px 24px", display: "flex", flexDirection: "column", alignItems: "center", gap: 6 }}>
         <span style={{ width: 56, height: 56, borderRadius: 999, border: "2.5px solid " + C.ok, color: C.ok, display: "grid", placeItems: "center", fontSize: 26, fontWeight: 600 }}>✓</span>
         <h1 style={{ fontSize: 19, margin: "12px 0 0" }}>Payment received</h1>
-        <p style={{ margin: 0, fontSize: 12.5, color: C.muted }}>A receipt has been sent to you.</p>
+        <p style={{ margin: 0, fontSize: 12.5, color: C.muted }}>
+          {String(payerEmail || "").trim()
+            ? "A receipt is on its way to " + String(payerEmail).trim() + "."
+            : "Your proof of payment is on this page — add your email next time to receive a copy."}
+        </p>
         <div style={{ width: "100%", marginTop: 16, display: "flex", flexDirection: "column" }}>
           {[
             ["Paid", money(d.amount, cur) + " " + cur],
@@ -744,9 +843,6 @@ export default function PayPage({ business, link }) {
   const waiting = session && TERMINAL.indexOf(liveStatus) < 0;
 
   const stickerAmt = cur + " " + money(d.amount, cur);
-  const payLabelAmt = head.pending
-    ? stickerAmt
-    : (head.currency + " " + money(head.amount, head.currency));
 
   /* ------------------------------------------------------------- the card */
   return shell(
@@ -808,52 +904,29 @@ export default function PayPage({ business, link }) {
         </p>
       ) : flow === "methods" && !waiting ? (
         <>
-          <div role="radiogroup" aria-label="Payment method" style={{ marginTop: 18, display: "flex", flexDirection: "column", gap: 8 }}>
-            {tabs.map((k) => {
-              const on = active === k;
-              return (
-                <button
-                  key={k}
-                  type="button"
-                  role="radio"
-                  aria-checked={on}
-                  onClick={() => { setTab(k); setPayError(""); }}
-                  style={{
-                    display: "flex", alignItems: "center", gap: 12, width: "100%",
-                    padding: "12px 14px", borderRadius: 12, textAlign: "left",
-                    cursor: "pointer", fontFamily: "inherit", color: C.ink,
-                    border: "1.5px solid " + (on ? C.accent : C.line),
-                    background: on ? C.accentSoft : "#fff",
-                  }}
-                >
-                  <MethodMarks id={k} />
-                  <span style={{ flex: 1, minWidth: 0 }}>
-                    <strong style={{ display: "block", fontSize: 13.5, lineHeight: 1.25 }}>{methodTitle(k)}</strong>
-                    <span style={{ display: "block", fontSize: 11.5, color: C.muted, marginTop: 2 }}>{methodNote(k)}</span>
-                  </span>
-                  <span
-                    aria-hidden="true"
-                    style={{
-                      width: 18, height: 18, borderRadius: 999, flexShrink: 0, boxSizing: "border-box",
-                      border: on ? "5px solid " + C.accent : "1.5px solid #c8ccd1",
-                      background: "#fff",
-                    }}
-                  />
-                </button>
-              );
-            })}
+          <div role="list" aria-label="Payment method" style={{ marginTop: 18, display: "flex", flexDirection: "column", gap: 8 }}>
+            {tabs.map((k) => (
+              <button
+                key={k}
+                type="button"
+                onClick={() => { setTab(k); setFlow("details"); setPayError(""); }}
+                style={{
+                  display: "flex", alignItems: "center", gap: 12, width: "100%",
+                  padding: "12px 14px", borderRadius: 12, textAlign: "left",
+                  cursor: "pointer", fontFamily: "inherit", color: C.ink,
+                  border: "1.5px solid " + C.line,
+                  background: "#fff",
+                }}
+              >
+                <MethodMarks id={k} />
+                <span style={{ flex: 1, minWidth: 0, fontFamily: SANS }}>
+                  <strong style={{ display: "block", fontSize: 14, fontWeight: 600, letterSpacing: "-0.011em", lineHeight: 1.3 }}>{methodTitle(k)}</strong>
+                  <span style={{ display: "block", fontSize: 12.5, fontWeight: 500, letterSpacing: "-0.006em", color: C.muted, marginTop: 1, lineHeight: 1.35 }}>{methodNote(k)}</span>
+                </span>
+                <span aria-hidden="true" style={{ color: C.faint, fontSize: 16, lineHeight: 1, flexShrink: 0 }}>›</span>
+              </button>
+            ))}
           </div>
-          <button
-            type="button"
-            onClick={() => { setFlow("details"); setPayError(""); }}
-            style={{
-              marginTop: 16, width: "100%", padding: "14px 18px", borderRadius: 12, border: 0,
-              background: C.accent, color: "#fff", fontSize: 14.5, fontWeight: 700,
-              fontFamily: "inherit", cursor: "pointer",
-            }}
-          >
-            Pay · {payLabelAmt}
-          </button>
         </>
       ) : (
         <>
@@ -1052,82 +1125,95 @@ export default function PayPage({ business, link }) {
             {/* ------------------------------------------------- crypto */}
             {active === "stablecoin" ? (
               depositAddress ? (
-                <div style={{ display: "flex", flexDirection: "column", gap: 14, alignItems: "center" }}>
-                  <Stages names={["Address ready", "Deposit seen", "Confirmed"]} at={1} />
-                  <div style={{ width: "100%", padding: 14, borderRadius: 12, background: "#fbfcfe", border: "1px solid " + C.line, display: "flex", flexDirection: "column", alignItems: "center", gap: 11 }}>
-                    <span style={{ fontSize: 11, color: C.faint }}>Scan with your mobile wallet</span>
-                    {qr ? (
-                      <img src={qr} alt="Deposit address QR code" width="152" height="152" style={{ display: "block", borderRadius: 8, background: "#fff" }} />
-                    ) : <div style={{ width: 152, height: 152, borderRadius: 8, background: C.chip }} />}
-                    <Field label="Deposit address" value={depositAddress} />
-                    {session.deposit_memo ? <Field label="Memo (required)" value={session.deposit_memo} /> : null}
-                    {/* The three facts a payer must get right, stated plainly. */}
-                    <div style={{ width: "100%", display: "flex", flexDirection: "column", gap: 2 }}>
-                      <div style={{ display: "flex", justifyContent: "space-between", padding: "7px 0", fontSize: 12, color: C.muted }}>
-                        <span>Network</span>
-                        <strong style={{ color: C.ink, fontWeight: 600 }}>{activeNet ? activeNet.sub : session.source_chain}</strong>
-                      </div>
-                      <div style={{ display: "flex", justifyContent: "space-between", padding: "7px 0", fontSize: 12, color: C.muted, borderTop: "1px dashed " + C.line }}>
-                        <span>Send exactly</span>
-                        <strong style={{ fontFamily: MONO, fontSize: 13.5, color: C.ink }}>
-                          {session.customer_total_usdc || session.charge_amount} USDC
-                        </strong>
-                      </div>
-                      <div style={{ display: "flex", justifyContent: "space-between", padding: "7px 0", fontSize: 12, color: C.muted, borderTop: "1px dashed " + C.line }}>
-                        <span>{d.business_name} receives</span>
-                        <span style={{ fontFamily: MONO, color: C.ink }}>{money(d.amount, cur)} {cur}</span>
-                      </div>
+                <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 16, paddingTop: 6 }}>
+                  {qr ? (
+                    <img src={qr} alt="Scan to copy the deposit address into your wallet" width="196" height="196" style={{ display: "block", width: 196, height: 196, background: "#fff" }} />
+                  ) : (
+                    <div style={{ width: 196, height: 196, display: "grid", placeItems: "center" }}><Spinner size={22} /></div>
+                  )}
+                  <p style={{ margin: 0, textAlign: "center", fontSize: 14.5, fontWeight: 500, color: C.muted, lineHeight: 1.55 }}>
+                    Send exactly{" "}
+                    <strong style={{ color: C.ink, fontWeight: 700 }}>{session.customer_total_usdc || session.charge_amount}</strong>{" "}
+                    <img src="/tokens/token-usdc.svg" alt="" width="16" height="16" style={{ display: "inline-block", verticalAlign: "-3px", borderRadius: 999 }} />
+                    {" "}USDC on{" "}
+                    {chainLockup(depositChain) ? (
+                      <img src={chainLockup(depositChain)} alt={activeNet ? activeNet.sub : depositChain} style={{ height: 18, width: "auto", display: "inline-block", verticalAlign: "-4px" }} />
+                    ) : (
+                      <>
+                        <img src={chainSrc(depositChain)} alt="" width="14" height="14" style={{ display: "inline-block", verticalAlign: "-2px", borderRadius: chainRadius(depositChain), background: "#fff" }} />
+                        {" "}
+                        <strong style={{ color: C.ink, fontWeight: 600 }}>{activeNet ? activeNet.sub : depositChain}</strong>
+                      </>
+                    )}
+                    {" "}to
+                  </p>
+                  <WalletLine value={depositAddress} />
+                  {depositMemo ? (
+                    <div style={{ width: "100%", display: "flex", flexDirection: "column", alignItems: "center", gap: 4 }}>
+                      <span style={{ fontSize: 12, fontWeight: 600, color: C.warn }}>Memo, required</span>
+                      <WalletLine value={depositMemo} />
                     </div>
+                  ) : null}
+                  <div style={{ width: "100%", paddingTop: 14, borderTop: "1px dashed #e4e7f0", textAlign: "center" }}>
+                    <div style={{ fontSize: 13, fontWeight: 500, color: C.muted }}>Supported networks</div>
+                    <div style={{ display: "flex", justifyContent: "center", gap: 12, marginTop: 12, flexWrap: "wrap" }}>
+                      {networks.map((n) => {
+                        const on = n.chain === depositChain;
+                        return (
+                          <img key={n.chain} src={chainSrc(n.chain)} alt={n.sub} title={n.sub} width="32" height="32"
+                            style={{ display: "block", width: 32, height: 32, borderRadius: chainRadius(n.chain), background: "#fff", opacity: on ? 1 : 0.4, boxShadow: on ? "0 0 0 2px #fff, 0 0 0 4px " + C.accent : "0 0 0 1px rgba(20,26,46,0.08)" }} />
+                        );
+                      })}
+                    </div>
+                    <p style={{ margin: "10px 0 0", fontSize: 12, color: C.faint, lineHeight: 1.45 }}>
+                      This address is for {activeNet ? activeNet.sub : depositChain} only.
+                    </p>
+                    {networks.some((n) => n.chain === "stellar") ? (
+                      <p style={{ margin: "8px 0 0", fontSize: 11, color: C.faint, lineHeight: 1.4 }}>
+                        Stellar is a trademark of the Stellar Development Foundation. ElementPay is not affiliated with or endorsed by SDF.
+                      </p>
+                    ) : null}
                   </div>
-                  {session.deposit_memo ? (
-                    <p style={{ margin: 0, padding: "9px 11px", borderRadius: 9, background: C.warnBg, color: C.warn, fontSize: 11.5, fontWeight: 600, lineHeight: 1.5 }}>
-                      A Stellar payment without this memo cannot be matched and needs manual recovery.
-                    </p>
+                  <p style={{ margin: 0, fontSize: 12.5, color: C.muted, textAlign: "center" }}>Waiting for this deposit.</p>
+                  {held === 0 ? (
+                    <button type="button" onClick={refreshQuote} disabled={quoting}
+                      style={{ width: "100%", padding: "12px 16px", borderRadius: 10, border: 0, background: C.accent, color: "#fff", fontSize: 13.5, fontWeight: 600, fontFamily: "inherit", cursor: quoting ? "default" : "pointer" }}>
+                      {quoting ? "Refreshing…" : "Refresh quote"}
+                    </button>
                   ) : null}
-                  <Waiting title="Waiting for your deposit">
-                    Send exactly {session.customer_total_usdc || session.charge_amount} USDC on{" "}
-                    {activeNet ? activeNet.sub : session.source_chain}. Do not use another network.
-                  </Waiting>
-                  {held != null ? (
-                    <p style={{ margin: 0, fontSize: 11, color: held > 0 ? C.faint : C.warn, fontWeight: held > 0 ? 400 : 700 }}>
-                      {held > 0
-                        ? "Quote holds for " + Math.floor(held / 60) + ":" + String(held % 60).padStart(2, "0")
-                        : "Quote expired — refresh before sending"}
-                    </p>
-                  ) : null}
-                  <button type="button" onClick={refreshQuote} disabled={quoting}
-                    style={{ width: "100%", padding: "13px 16px", borderRadius: 10, border: 0, background: held === 0 ? C.accent : C.ink, color: "#fff", fontSize: 13.5, fontWeight: 600, fontFamily: "inherit", cursor: quoting ? "default" : "pointer", opacity: quoting ? 0.6 : 1, display: "flex", alignItems: "center", justifyContent: "center", gap: 8 }}>
-                    {quoting ? <><Spinner size={14} color="#fff" /> Refreshing…</> : "Refresh quote"}
-                  </button>
                   <button type="button" onClick={reset}
-                    style={{ width: "100%", padding: "11px 16px", borderRadius: 10, border: "1px solid " + C.line, background: "#fff", color: C.ink, fontSize: 13, fontWeight: 600, fontFamily: "inherit", cursor: "pointer" }}>
-                    Cancel payment
+                    style={{ padding: 0, border: 0, background: "transparent", color: C.muted, fontSize: 13, fontWeight: 600, fontFamily: "inherit", cursor: "pointer" }}>
+                    Cancel
                   </button>
                 </div>
               ) : (
                 <div style={{ display: "flex", flexDirection: "column", gap: 13 }}>
-                  <span style={{ fontSize: 11.5, fontWeight: 600, color: C.muted }}>Choose a network</span>
                   {networks.length ? (
                     <>
-                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 7 }}>
-                        {networks.map((n) => {
-                          const on = activeNet && activeNet.chain === n.chain;
-                          return (
-                            <button key={n.chain} type="button" onClick={() => { setNetChain(n.chain); setPayError(""); }} aria-pressed={Boolean(on)}
-                              style={{
-                                display: "flex", alignItems: "center", gap: 6, padding: "9px 8px", borderRadius: 10,
-                                cursor: "pointer", fontFamily: "inherit", background: "#fff",
-                                border: "1.5px solid " + (on ? C.accent : C.line),
-                                boxShadow: on ? "0 0 0 3px " + C.accentSoft : "none",
-                              }}>
-                              <img src={chainSrc(n.chain)} alt="" width="18" height="18" style={{ display: "block", borderRadius: 999, flexShrink: 0 }} />
-                              <span style={{ minWidth: 0, textAlign: "left" }}>
-                                <span style={{ display: "block", fontSize: 11, fontWeight: 600, color: C.ink, lineHeight: 1.2 }}>{n.label}</span>
-                                <span style={{ display: "block", fontSize: 9.5, color: C.faint, lineHeight: 1.3 }}>{n.sub}</span>
-                              </span>
-                            </button>
-                          );
-                        })}
+                      <div style={{ textAlign: "center" }}>
+                        <div style={{ fontSize: 13, fontWeight: 500, color: C.muted }}>Supported networks</div>
+                        <div style={{ display: "flex", justifyContent: "center", gap: 12, marginTop: 12, flexWrap: "wrap" }}>
+                          {networks.map((n) => {
+                            const on = activeNet && activeNet.chain === n.chain;
+                            return (
+                              <button key={n.chain} type="button" onClick={() => { setNetChain(n.chain); setPayError(""); }} aria-pressed={Boolean(on)} aria-label={n.sub}
+                                style={{ padding: 0, border: 0, background: "transparent", cursor: "pointer", borderRadius: chainRadius(n.chain) }}>
+                                <img src={chainSrc(n.chain)} alt="" width="32" height="32"
+                                  style={{ display: "block", width: 32, height: 32, borderRadius: chainRadius(n.chain), background: "#fff", boxShadow: on ? "0 0 0 2px #fff, 0 0 0 4px " + C.accent : "0 0 0 1px rgba(20,26,46,0.08)" }} />
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <p style={{ margin: "8px 0 0", fontSize: 12.5, fontWeight: 600, color: C.ink }}>
+                          {activeNet && chainLockup(activeNet.chain) ? (
+                            <img src={chainLockup(activeNet.chain)} alt={activeNet.sub} style={{ height: 20, width: "auto", display: "inline-block" }} />
+                          ) : (activeNet ? activeNet.sub : "")}
+                        </p>
+                        {networks.some((n) => n.chain === "stellar") ? (
+                          <p style={{ margin: "6px 0 0", fontSize: 11, color: C.faint, lineHeight: 1.4 }}>
+                            Stellar is a trademark of the Stellar Development Foundation. ElementPay is not affiliated with or endorsed by SDF.
+                          </p>
+                        ) : null}
                       </div>
                       {/* Fee breakdown. The bridge fee is charged to the
                           customer, so every line of it is shown. */}
@@ -1186,7 +1272,7 @@ export default function PayPage({ business, link }) {
                         style={{ padding: "14px 18px", borderRadius: 10, border: 0, background: C.accent, color: "#fff", fontSize: 14, fontWeight: 600, fontFamily: "inherit", cursor: paying ? "default" : "pointer", opacity: paying ? 0.6 : 1 }}>
                         {paying
                           ? <><Spinner size={15} color="#fff" /> Preparing…</>
-                          : "Pay with USDC · " + ((stableQuote && stableQuote.customer_total_usdc) || (usdcPrice && usdcPrice.charge_amount) || "") + " USDC"}
+                          : "Show QR code"}
                       </button>
                     </>
                   ) : (
