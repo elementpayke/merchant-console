@@ -235,7 +235,7 @@ const Check = ({ children }) => (
   </li>
 );
 
-export default function PayPage({ business, link, embed, preview, initialData }) {
+export default function PayPage({ business, link, embed = false, preview = false, initialData = null }) {
   const [state, setState] = React.useState({ phase: "loading" });
   const [tab, setTab] = React.useState(null);
   const [country, setCountry] = React.useState("");
