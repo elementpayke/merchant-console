@@ -108,6 +108,16 @@ function payErrorMessage(body, fallback) {
   return fallback;
 }
 
+/* STK start failures can carry operator diagnostics (signer keys, RPC,
+   on-chain create). Payers only ever see the plain fallback. */
+const MPESA_UNAVAILABLE = "M-Pesa is unavailable right now. Try another method.";
+function mpesaPayerMessage(msg) {
+  if (!msg || /misconfigur|wallet|chain|rpc|web3|onramp|private key|hexadecimal|signer|contract|psp/i.test(msg)) {
+    return MPESA_UNAVAILABLE;
+  }
+  return msg;
+}
+
 /** Project partner onramp.countries → hosted-checkout methods list. */
 function methodsFromOnramp(onrampCountries, accepts, sourceChains) {
   const acceptsSet = (accepts || []).map((a) => String(a).toLowerCase());
@@ -604,7 +614,11 @@ export default function PayPage({ business, link, embed = false, preview = false
         { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(Object.assign({ payer_name: name, payer: payer }, payload)) },
       );
       const body = await res.json().catch(() => null);
-      if (!res.ok) { setPayError(payErrorMessage(body, "The payment could not be started. Try again.")); return null; }
+      if (!res.ok) {
+        const msg = payErrorMessage(body, "The payment could not be started. Try again.");
+        setPayError(payload && payload.method === "mpesa" ? mpesaPayerMessage(msg) : msg);
+        return null;
+      }
       const data = (body && body.data) || {};
       setSession(data); setLiveStatus(data.status || "pending");
       return data;
