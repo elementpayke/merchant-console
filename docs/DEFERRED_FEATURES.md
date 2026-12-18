@@ -4,7 +4,7 @@ Features removed or hidden from the signed-in merchant path until they are
 backed by real aggregator APIs (or an explicit product decision to ship a
 placeholder). Reinstate by reversing the notes below and wiring the data.
 
-Last updated: 2026-11-30 (Settings park + Catalog/Subscriptions + Acme wipe).
+Last updated: 2026-12-18 (Teams page un-deferred for invites).
 
 ## Overview
 
@@ -58,7 +58,7 @@ in this doc until each has a real feed or save API.
 
 | Tab | Why deferred | Reinstate when |
 |------|----------------|----------------|
-| **Team and roles** | Acme roster / invite matrix; no team API | Invite + role APIs |
+| **Team and roles** (Settings tab) | Permission matrix and extra roles have no API yet | Role management APIs. Invites themselves now live on the Teams page (see below) |
 | **Security** | Fake device sessions / login history | Session list + revoke from auth service |
 | **Fee schedule** | Read-only commercial terms were illustrative | Per-merchant fee schedule from ops/billing |
 | **Data and exports** | Toast emailed `achieng@acme.co`; no export job | Async export + email to signed-in user |
@@ -66,6 +66,13 @@ in this doc until each has a real feed or save API.
 | **Activity log** | Demo audit rows | Real audit log endpoint |
 
 **Kept:** Identity, Branding, Money, Payment methods, Notifications.
+
+## Reinstated
+
+| Item | Backed by | Notes |
+|------|-----------|-------|
+| **Teams page** (rail, above Settings) | `GET /businesses/me/team`, `POST /businesses/me/team/invites`, `POST /businesses/me/team/invites/accept` (aggregator #1508/#1509) | Lists members and pending invites, sends Admin invites, and accepts `#invite=<token>` links after sign-in. A 404 from an older API leaves the page showing just the owner. |
+| **Identity save** (Settings) | `PATCH /businesses/me` | Business name, support email, website, tagline and scope save to the business. Discard restores the last loaded values. |
 
 ## Wallets
 
