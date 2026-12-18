@@ -1226,7 +1226,7 @@ export default function PayPage({ business, link, embed, preview, initialData })
                             </div>
                             <div style={{ display: "flex", justifyContent: "space-between", padding: "8px 0", fontSize: 12, color: C.muted }}>
                               <span>
-                                Network fee (CCTP)
+                                Network fee
                                 {Number(stableQuote.bridge_fee_usdc) === 0 ? (
                                   <span style={{ color: C.ok, fontWeight: 600 }}> · none on {activeNet.sub}</span>
                                 ) : null}
@@ -1260,7 +1260,7 @@ export default function PayPage({ business, link, embed, preview, initialData })
                       </div>
                       {activeNet && activeNet.chain === "stellar" ? (
                         <p style={{ margin: 0, fontSize: 11.5, color: C.muted, lineHeight: 1.5 }}>
-                          Stellar settles directly — no bridge fee. You will need to attach a memo.
+                          Stellar settles directly — no network fee. You will need to attach a memo.
                         </p>
                       ) : null}
                       {customerNameField}
