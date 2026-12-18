@@ -118,33 +118,29 @@ function mpesaPayerMessage(msg) {
   return msg;
 }
 
-/** Project partner onramp.countries → hosted-checkout methods list. */
-function methodsFromOnramp(onrampCountries, accepts, sourceChains) {
-  const acceptsSet = (accepts || []).map((a) => String(a).toLowerCase());
+/** Mobile-money countries a link can actually start.
+
+   Link resolve lists every Yellow Card market whenever `momo` is accepted,
+   without checking any of them is live. Outside Kenya, /pay needs a
+   provider `network_id`, so a country is only offered once the live OnRamp
+   catalog has it enabled with at least one provider id. Kenya rides native
+   STK and needs only `mpesa`. */
+function payableMomoCountries(listed, accepts, onrampCountries) {
   const out = [];
-  if (acceptsSet.indexOf("mpesa") >= 0 && onrampCountries) {
-    const momoCountries = [];
-    Object.keys(onrampCountries).forEach((code) => {
-      const entry = onrampCountries[code];
-      if (!entry || !entry.enabled) return;
-      const cc = String(entry.country_code || code).toUpperCase();
-      if (!MARKETS[cc]) return;
-      const pms = entry.payment_methods || {};
-      const momo = pms.mobile_money || {};
-      const lead = (MARKETS[cc] && MARKETS[cc].lead) || "mobile_money";
-      if (momo.enabled) {
-        momoCountries.push({
-          code: cc, currency: entry.currency, native: cc === "KE", lead,
-          providers: momo.providers || [], label: momo.label || "Mobile money",
-        });
-      }
-    });
-    if (momoCountries.length) out.push({ key: "mobile_money", label: "Mobile money", quote_type: "mobile_money", countries: momoCountries });
+  if (accepts.indexOf("mpesa") >= 0) {
+    const ke = (listed || []).find((c) => c.code === "KE") || {};
+    out.push({ ...ke, code: "KE", currency: "KES", native: true });
   }
-  if (acceptsSet.indexOf("paybill") >= 0) out.push(PAYBILL_BANK);
-  if (acceptsSet.indexOf("usdc_evm") >= 0) {
-    out.push({ key: "stablecoin", label: "Stablecoin", quote_type: "stable_usdc", chains: sourceChains || [] });
-  }
+  if (accepts.indexOf("momo") < 0 || !onrampCountries) return out;
+  Object.keys(onrampCountries).forEach((key) => {
+    const entry = onrampCountries[key] || {};
+    const cc = String(entry.country_code || key).toUpperCase();
+    if (cc === "KE" || !MARKETS[cc] || !entry.enabled) return;
+    const momo = (entry.payment_methods || {}).mobile_money || {};
+    const providers = (momo.providers || []).filter((p) => p && (p.id || p.network_id));
+    if (!momo.enabled || !providers.length) return;
+    out.push({ code: cc, currency: entry.currency, native: false, lead: MARKETS[cc].lead, providers });
+  });
   return out;
 }
 
@@ -291,7 +287,6 @@ export default function PayPage({ business, link, embed = false, preview = false
   const [qr, setQr] = React.useState("");
   const [held, setHeld] = React.useState(null);
   const [providers, setProviders] = React.useState(null);
-  const [providerErr, setProviderErr] = React.useState("");
   const [onrampCountries, setOnrampCountries] = React.useState(null);
   const [selectedProviderId, setSelectedProviderId] = React.useState("");
   /* Per-chain fee breakdown. The customer pays the CCTP bridge fee, so it has
@@ -333,9 +328,10 @@ export default function PayPage({ business, link, embed = false, preview = false
     accepts.push("mpesa");
   }
 
-  /* Live partner OnRamp catalog — same shape as GET /partner/catalog. */
+  /* Live partner OnRamp catalog — same shape as GET /partner/catalog. Only
+     non-Kenyan mobile money depends on it. */
   React.useEffect(() => {
-    if (state.phase !== "ready" || accepts.indexOf("mpesa") < 0) return;
+    if (state.phase !== "ready" || accepts.indexOf("momo") < 0) return;
     let off = false;
     (async () => {
       try {
@@ -350,29 +346,15 @@ export default function PayPage({ business, link, embed = false, preview = false
   }, [state.phase, accepts.join(",")]);
 
   const catalog = React.useMemo(() => {
-    const skeleton = () => {
-      if (Array.isArray(d.methods) && d.methods.length) {
-        return d.methods.map((m) => (m.key === "bank_transfer" ? { ...m, key: "bank" } : m));
-      }
-      const out = [];
-      if (accepts.indexOf("mpesa") >= 0) out.push({ key: "mobile_money", countries: [{ code: "KE", native: true }] });
-      if (accepts.indexOf("paybill") >= 0) out.push(PAYBILL_BANK);
-      if (accepts.indexOf("usdc_evm") >= 0) out.push({ key: "stablecoin", chains: d.source_chains || [] });
-      return out;
-    };
-    if (onrampCountries) {
-      const live = methodsFromOnramp(onrampCountries, accepts, d.source_chains || []);
-      /* Local/sandbox YC often leaves every rail disabled — keep the resolve
-         skeleton so the payer still sees the partner country → method tree. */
-      const hasFiat = live.some((m) => m.key === "mobile_money");
-      if (hasFiat) return live;
-      const base = skeleton();
-      const stable = live.find((m) => m.key === "stablecoin");
-      if (stable && !base.some((m) => m.key === "stablecoin")) base.push(stable);
-      return base;
-    }
-    return skeleton();
-  }, [onrampCountries, d.methods, d.accepts, d.source_chains, accepts.join(",")]);
+    const listed = Array.isArray(d.methods) ? d.methods : [];
+    const listedMomo = (listed.find((m) => m.key === "mobile_money") || {}).countries || [];
+    const out = [];
+    const momoCountries = payableMomoCountries(listedMomo, accepts, onrampCountries);
+    if (momoCountries.length) out.push({ key: "mobile_money", label: "Mobile money", quote_type: "mobile_money", countries: momoCountries });
+    if (accepts.indexOf("paybill") >= 0) out.push(PAYBILL_BANK);
+    if (accepts.indexOf("usdc_evm") >= 0) out.push({ key: "stablecoin", label: "Stablecoin", quote_type: "stable_usdc", chains: d.source_chains || [] });
+    return out;
+  }, [onrampCountries, d.methods, d.source_chains, accepts.join(",")]);
 
   const offeredCountries = React.useMemo(() => {
     const codes = {};
@@ -455,6 +437,28 @@ export default function PayPage({ business, link, embed = false, preview = false
     return () => clearInterval(h);
   }, [state.phase]);
 
+  /* When the hold runs out before the payer commits, re-price rather than sit
+     at 0:00: re-resolve the link for fresh pricing and re-quote the chain. A
+     started stablecoin session has its own "Refresh quote". The preview has
+     no live price to refresh, so it only restarts the clock. */
+  const [priceRev, setPriceRev] = React.useState(0);
+  React.useEffect(() => {
+    if (held !== 0 || session || state.phase !== "ready") return;
+    let off = false;
+    (async () => {
+      if (!initialData) {
+        try {
+          const res = await fetch(BASE + "/public/merchants/" + encodeURIComponent(business) + "/l/" + encodeURIComponent(link));
+          const body = await res.json().catch(() => null);
+          if (off || !res.ok || !body) return;
+          setState({ phase: "ready", data: body.data || body });
+        } catch (e) { return; }
+      }
+      if (!off) { setPriceRev((v) => v + 1); setHeld(90); }
+    })();
+    return () => { off = true; };
+  }, [held, session, state.phase]);
+
   /* Paybill pay-to details. Older APIs drop the structured fields from the
      /pay response but still spell them out in next_step. */
   const payTo = React.useMemo(() => {
@@ -496,61 +500,20 @@ export default function PayPage({ business, link, embed = false, preview = false
     const fromCatalog = (row && row.providers) || null;
     if (fromCatalog && fromCatalog.length) {
       setProviders(fromCatalog);
-      setProviderErr("");
       const first = fromCatalog[0];
       const brand = brandKeyForProvider(first);
       setWallet(brand || String(first.code || first.name || "").toLowerCase());
       setSelectedProviderId(String(first.id || ""));
       return;
     }
-    /* Country not yet hydrated from live catalog — fall back to market wallets
-       for KE native, or refresh via payment-methods for other markets. */
+    /* Only native Kenya reaches here without catalog providers: STK is M-Pesa. */
     if (isNative && active === "mobile_money" && mk && mk.wallets) {
       setProviders(mk.wallets.map((w) => ({ code: w, name: (BRAND[w] && BRAND[w].name) || w, id: "" })));
       setWallet(mk.wallets[0]);
       setSelectedProviderId("");
-      setProviderErr("");
       return;
     }
-    let off = false;
-    setProviders(null); setProviderErr("");
-    (async () => {
-      try {
-        const res = await fetch(
-          BASE + "/public/collect/payment-methods?country=" + encodeURIComponent(country),
-        );
-        const body = await res.json().catch(() => null);
-        if (off) return;
-        if (!res.ok) { setProviderErr("Wallet list is temporarily unavailable."); return; }
-        const data = (body && body.data) || {};
-        /* Partner payment-methods: either flat methods[] or onramp bucket. */
-        const rows = Array.isArray(data.methods)
-          ? data.methods
-          : Array.isArray(data.onramp) ? data.onramp : [];
-        const match = rows.find((r) => String(r.type || r.quote_type || "") === active);
-        const nets = (match && (match.networks || match.providers)) || [];
-        const normalized = nets.map((n) => ({
-          id: n.id || n.network_id || "",
-          code: n.code || "",
-          name: n.name || n.code || "Provider",
-          enabled: n.enabled !== false,
-        })).filter((n) => n.enabled !== false);
-        if (!normalized.length) {
-          if (mk && mk.wallets && active === "mobile_money") {
-            setProviders(mk.wallets.map((w) => ({ code: w, name: (BRAND[w] && BRAND[w].name) || w, id: "" })));
-            setWallet(mk.wallets[0]);
-          } else {
-            setProviders([]);
-          }
-          return;
-        }
-        setProviders(normalized);
-        const first = normalized[0];
-        setWallet(brandKeyForProvider(first) || String(first.code || "").toLowerCase());
-        setSelectedProviderId(String(first.id || ""));
-      } catch (e) { if (!off) setProviderErr("Wallet list is temporarily unavailable."); }
-    })();
-    return () => { off = true; };
+    setProviders([]);
   }, [active, country, isNative, catalog]);
 
   /* Quote the chosen chain so the bridge fee is on screen before the payer
@@ -572,7 +535,7 @@ export default function PayPage({ business, link, embed = false, preview = false
       finally { if (!off) setQuoting(false); }
     })();
     return () => { off = true; };
-  }, [active, activeNet && activeNet.chain, session]);
+  }, [active, activeNet && activeNet.chain, session, priceRev]);
 
   /* Sessions only advance when read, so without this nothing here ever learns
      a payment completed. Drives every rail to the same result screen. */
@@ -738,12 +701,15 @@ export default function PayPage({ business, link, embed = false, preview = false
   );
 
   const methodTitle = (k) => (METHOD_META[k] && METHOD_META[k].title) || TAB_LABEL[k] || k;
+  /* Wallets for the country's mobile-money row: the catalog's providers, or
+     the fixed STK wallet for native Kenya. Never the market's wish list. */
+  const momoRow = (momoEntry.countries || []).find((c) => c.code === country) || null;
+  const momoProviders = momoRow && Array.isArray(momoRow.providers) && !momoRow.native
+    ? momoRow.providers
+    : ((momoRow && momoRow.native && mk && mk.wallets) || []).map((w) => ({ code: w, name: (BRAND[w] && BRAND[w].name) || w }));
   const methodNote = (k) => {
     if (k === "mobile_money") {
-      const fromProviders = (providers && active === "mobile_money" ? providers : null);
-      const names = fromProviders
-        ? fromProviders.slice(0, 3).map((p) => p.name)
-        : ((mk && mk.wallets) || []).map((w) => (BRAND[w] && BRAND[w].name) || w).filter(Boolean);
+      const names = momoProviders.map((p) => p.name).filter(Boolean);
       if (names.length >= 2) return names.slice(0, 3).join(", ") + (names.length > 3 ? "…" : "");
       return "Approve the prompt on your phone";
     }
@@ -767,7 +733,8 @@ export default function PayPage({ business, link, embed = false, preview = false
   };
   const MethodMarks = ({ id }) => {
     if (id === "mobile_money") {
-      const wallets = ((mk && mk.wallets) || ["mpesa"]).slice(0, 3);
+      const wallets = momoProviders.map((p) => brandKeyForProvider(p))
+        .filter((w, i, a) => w && a.indexOf(w) === i).slice(0, 3);
       return (
         <span style={{ display: "inline-flex", alignItems: "center" }}>
           {wallets.map((w, i) => (
@@ -949,7 +916,7 @@ export default function PayPage({ business, link, embed = false, preview = false
           {usdcPrice ? (
             <span style={{ fontFamily: MONO }}>≈ {approxUsdc(usdcPrice.charge_amount)} USDC</span>
           ) : null}
-          {held != null ? (
+          {held != null && (!session || active === "stablecoin") ? (
             <span style={{ color: C.faint }}>
               · rate held {Math.floor(held / 60)}:{String(held % 60).padStart(2, "0")}
             </span>
@@ -1019,9 +986,6 @@ export default function PayPage({ business, link, embed = false, preview = false
               ) : (
                 <div style={{ display: "flex", flexDirection: "column", gap: 13 }}>
                   <span style={{ fontSize: 11.5, fontWeight: 700, color: C.muted }}>Choose your wallet</span>
-                  {!isNative && providerErr ? (
-                    <p style={{ margin: 0, padding: "10px 12px", borderRadius: 9, background: C.warnBg, color: C.warn, fontSize: 12, fontWeight: 600 }}>{providerErr}</p>
-                  ) : null}
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
                     {(providers && providers.length
                       ? providers.slice(0, 8).map((p) => {
@@ -1049,7 +1013,7 @@ export default function PayPage({ business, link, embed = false, preview = false
                             </button>
                           );
                         })
-                      : (mk ? mk.wallets : []).map((w) => {
+                      : (isNative && mk ? mk.wallets : []).map((w) => {
                           const on = wallet === w;
                           return (
                             <button key={w} type="button" onClick={() => { setWallet(w); setSelectedProviderId(""); setPayError(""); }} aria-pressed={on}
