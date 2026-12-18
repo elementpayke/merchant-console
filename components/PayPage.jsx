@@ -71,13 +71,49 @@ const FAILURES = {
   stablecoin: { code: "CR-3002", title: "Deposit window closed", why: "No deposit was seen in time and the address is now closed. Nothing was sent from your wallet." },
 };
 
+/* /pay only takes mpesa | momo | paybill | stable_usdc. The one bank rail a
+   link can actually start is Kenya's Bank & Paybill (pay-to business number +
+   one-time account), so Bank is only offered where that rail exists. */
+const PAYBILL_BANK = {
+  key: "bank", label: "Bank & Paybill", quote_type: "bank",
+  countries: [{ code: "KE", currency: "KES", native: true, providers: [{ key: "mpesa_paybill", name: "M-Pesa Paybill" }] }],
+};
+
+const FIELD_ERRORS = {
+  method: "This payment method isn't available for this link. Choose another way to pay.",
+  payer_name: "Enter your name so the merchant can see who paid.",
+  name: "Enter your name so the merchant can see who paid.",
+  email: "Enter a valid email for your receipt, or leave it blank.",
+  payer_phone: "Check the mobile number and try again.",
+  phone: "Check the mobile number and try again.",
+  country: "Choose the country you are paying from.",
+  network_id: "Pick a wallet to continue.",
+  source_chain: "Choose the network you are paying from.",
+};
+
+/** Turn an API error body (incl. FastAPI 422 `detail[]` / `data.errors[]`) into one plain sentence. */
+function payErrorMessage(body, fallback) {
+  const b = body || {};
+  const list = (b.data && Array.isArray(b.data.errors) && b.data.errors) || (Array.isArray(b.detail) && b.detail) || [];
+  if (list.length) {
+    const first = list[0] || {};
+    const loc = (Array.isArray(first.loc) ? first.loc : []).filter((p) => p !== "body");
+    for (let i = loc.length - 1; i >= 0; i--) {
+      if (FIELD_ERRORS[loc[i]]) return FIELD_ERRORS[loc[i]];
+    }
+    return "Some payment details were not accepted. Check them and try again.";
+  }
+  const msg = (typeof b.detail === "string" && b.detail) || b.message || "";
+  if (msg && !/^validation error$/i.test(msg)) return msg;
+  return fallback;
+}
+
 /** Project partner onramp.countries → hosted-checkout methods list. */
 function methodsFromOnramp(onrampCountries, accepts, sourceChains) {
   const acceptsSet = (accepts || []).map((a) => String(a).toLowerCase());
   const out = [];
   if (acceptsSet.indexOf("mpesa") >= 0 && onrampCountries) {
     const momoCountries = [];
-    const bankCountries = [];
     Object.keys(onrampCountries).forEach((code) => {
       const entry = onrampCountries[code];
       if (!entry || !entry.enabled) return;
@@ -85,7 +121,6 @@ function methodsFromOnramp(onrampCountries, accepts, sourceChains) {
       if (!MARKETS[cc]) return;
       const pms = entry.payment_methods || {};
       const momo = pms.mobile_money || {};
-      const bank = pms.bank || {};
       const lead = (MARKETS[cc] && MARKETS[cc].lead) || "mobile_money";
       if (momo.enabled) {
         momoCountries.push({
@@ -93,16 +128,10 @@ function methodsFromOnramp(onrampCountries, accepts, sourceChains) {
           providers: momo.providers || [], label: momo.label || "Mobile money",
         });
       }
-      if (bank.enabled) {
-        bankCountries.push({
-          code: cc, currency: entry.currency, lead,
-          providers: bank.providers || [], label: bank.label || "Bank",
-        });
-      }
     });
     if (momoCountries.length) out.push({ key: "mobile_money", label: "Mobile money", quote_type: "mobile_money", countries: momoCountries });
-    if (bankCountries.length) out.push({ key: "bank", label: "Bank", quote_type: "bank", countries: bankCountries });
   }
+  if (acceptsSet.indexOf("paybill") >= 0) out.push(PAYBILL_BANK);
   if (acceptsSet.indexOf("usdc_evm") >= 0) {
     out.push({ key: "stablecoin", label: "Stablecoin", quote_type: "stable_usdc", chains: sourceChains || [] });
   }
@@ -317,6 +346,7 @@ export default function PayPage({ business, link, embed = false, preview = false
       }
       const out = [];
       if (accepts.indexOf("mpesa") >= 0) out.push({ key: "mobile_money", countries: [{ code: "KE", native: true }] });
+      if (accepts.indexOf("paybill") >= 0) out.push(PAYBILL_BANK);
       if (accepts.indexOf("usdc_evm") >= 0) out.push({ key: "stablecoin", chains: d.source_chains || [] });
       return out;
     };
@@ -324,7 +354,7 @@ export default function PayPage({ business, link, embed = false, preview = false
       const live = methodsFromOnramp(onrampCountries, accepts, d.source_chains || []);
       /* Local/sandbox YC often leaves every rail disabled — keep the resolve
          skeleton so the payer still sees the partner country → method tree. */
-      const hasFiat = live.some((m) => m.key === "mobile_money" || m.key === "bank");
+      const hasFiat = live.some((m) => m.key === "mobile_money");
       if (hasFiat) return live;
       const base = skeleton();
       const stable = live.find((m) => m.key === "stablecoin");
@@ -373,6 +403,7 @@ export default function PayPage({ business, link, embed = false, preview = false
   const stableOk = accepts.indexOf("usdc_evm") >= 0;
   const usable = (country ? catalog.filter(servesCountry) : catalog).filter((m) => {
     if (m.key === "stablecoin") return stableOk;
+    if (m.key === "bank") return accepts.indexOf("paybill") >= 0 && (!country || country === "KE");
     return true;
   });
   const tabs = usable.map((m) => m.key);
@@ -413,6 +444,20 @@ export default function PayPage({ business, link, embed = false, preview = false
     const h = setInterval(() => setHeld((v) => (v == null ? v : Math.max(0, v - 1))), 1000);
     return () => clearInterval(h);
   }, [state.phase]);
+
+  /* Paybill pay-to details. Older APIs drop the structured fields from the
+     /pay response but still spell them out in next_step. */
+  const payTo = React.useMemo(() => {
+    const s = session || {};
+    const step = String(s.next_step || "");
+    const grab = (re) => { const m = step.match(re); return m ? m[1] : ""; };
+    return {
+      paybill: s.paybill_number || grab(/business number\s+(\d+)/i),
+      account: s.account_number || grab(/account\s+(\d+)/i),
+      amount: s.charge_amount || (localPrice && localPrice.charge_amount) || d.amount,
+      currency: s.charge_currency || (localPrice && localPrice.charge_currency) || cur,
+    };
+  }, [session, localPrice && localPrice.charge_amount, d.amount, cur]);
 
   const depositAddress = (session && session.deposit_address) || "";
   const depositMemo = (session && session.deposit_memo) || "";
@@ -559,7 +604,7 @@ export default function PayPage({ business, link, embed = false, preview = false
         { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(Object.assign({ payer_name: name, payer: payer }, payload)) },
       );
       const body = await res.json().catch(() => null);
-      if (!res.ok) { setPayError((body && body.message) || "The payment could not be started."); return null; }
+      if (!res.ok) { setPayError(payErrorMessage(body, "The payment could not be started. Try again.")); return null; }
       const data = (body && body.data) || {};
       setSession(data); setLiveStatus(data.status || "pending");
       return data;
@@ -581,7 +626,7 @@ export default function PayPage({ business, link, embed = false, preview = false
     const networkId = (net && (net.id || net.network_id)) || selectedProviderId;
     if (!networkId) { setPayError("Pick a wallet to continue."); return; }
     return startPay({
-      method: "mobile_money",
+      method: "momo",
       payer_phone: msisdn,
       country,
       network_id: networkId,
@@ -692,9 +737,9 @@ export default function PayPage({ business, link, embed = false, preview = false
       const bankProviders = ((bankEntry.countries || []).find((c) => c.code === country) || {}).providers || [];
       if (bankProviders.length) {
         const n = bankProviders.length;
-        return n === 1 ? bankProviders[0].name : n + " banks · " + ((mk && mk.bankRail) || "local rail");
+        return n === 1 ? bankProviders[0].name : n + " banks";
       }
-      return mk && mk.bankRail ? ("Via " + mk.bankRail) : METHOD_META.bank.note;
+      return METHOD_META.bank.note;
     }
     if (k === "stablecoin") {
       const names = networks.map((n) => n.sub).filter((n, i, a) => a.indexOf(n) === i);
@@ -798,7 +843,7 @@ export default function PayPage({ business, link, embed = false, preview = false
         <div style={{ width: "100%", marginTop: 16, display: "flex", flexDirection: "column" }}>
           {[
             ["Paid", money(d.amount, cur) + " " + cur],
-            ["Method", TAB_LABEL[active] + (session && session.account_number ? " · " + session.account_number : "")],
+            ["Method", TAB_LABEL[active] + (active === "bank" && payTo.account ? " · " + payTo.account : "")],
             ["Reference", (session && session.public_id ? session.public_id.slice(0, 8).toUpperCase() : "—")],
             ["Time", "Just now"],
           ].map(([k, v]) => (
@@ -1043,17 +1088,21 @@ export default function PayPage({ business, link, embed = false, preview = false
 
             {/* --------------------------------------------------- bank */}
             {active === "bank" ? (
-              session && session.account_number ? (
+              session ? (
                 <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
                   <Stages names={["Details ready", "Awaiting transfer", "Matched"]} at={1} />
-                  <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
-                    <Field label="Business number" value={session.paybill_number} />
-                    <Field label="Account no." value={session.account_number} />
-                    <Field label="Amount" value={money(session.charge_amount, session.charge_currency) + " " + session.charge_currency} />
-                  </div>
+                  {payTo.paybill && payTo.account ? (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+                      <Field label="Business number" value={payTo.paybill} />
+                      <Field label="Account no." value={payTo.account} />
+                      <Field label="Amount" value={money(payTo.amount, payTo.currency) + " " + payTo.currency} />
+                    </div>
+                  ) : session.next_step ? (
+                    <p style={{ margin: 0, padding: "11px 12px", borderRadius: 10, background: "#fbfcfe", border: "1px solid " + C.line, fontSize: 12.5, color: C.ink, lineHeight: 1.55 }}>{session.next_step}</p>
+                  ) : null}
                   <Waiting title="Waiting for your transfer">
-                    Send exactly {money(session.charge_amount, session.charge_currency)}{" "}
-                    {session.charge_currency} from your banking app. A different
+                    Send exactly {money(payTo.amount, payTo.currency)}{" "}
+                    {payTo.currency} from M-Pesa or your banking app. A different
                     amount will not match.
                   </Waiting>
                   <button type="button" onClick={reset}
@@ -1068,15 +1117,13 @@ export default function PayPage({ business, link, embed = false, preview = false
                     <span style={{ flex: 1, minWidth: 0 }}>
                       <strong style={{ display: "block", fontSize: 13 }}>Pay by bank</strong>
                       <span style={{ fontSize: 11.5, color: C.muted }}>
-                        Send {mk ? mk.currency : cur} from any {mk ? mk.name : ""} banking app
-                        {providers && providers.length ? " · " + providers.length + " banks supported" : ""}.
+                        Send {mk ? mk.currency : cur} to our Paybill from M-Pesa or any {mk ? mk.name : ""} banking app
+                        {providers && providers.length ? " · " + providers.length + (providers.length === 1 ? " bank" : " banks") + " supported" : ""}.
                       </span>
                     </span>
-                    {mk && mk.bankRail ? (
-                      <span style={{ padding: "3px 8px", borderRadius: 999, background: C.accentSoft, color: C.accentInk, fontSize: 10, fontWeight: 600, flexShrink: 0 }}>
-                        {mk.bankRail}
-                      </span>
-                    ) : null}
+                    <span style={{ padding: "3px 8px", borderRadius: 999, background: C.accentSoft, color: C.accentInk, fontSize: 10, fontWeight: 600, flexShrink: 0 }}>
+                      Paybill
+                    </span>
                   </div>
                   {providers && providers.length ? (
                     <div style={{ maxHeight: 160, overflowY: "auto", display: "flex", flexDirection: "column", gap: 4 }}>
@@ -1103,17 +1150,13 @@ export default function PayPage({ business, link, embed = false, preview = false
                   <ul style={{ margin: 0, padding: 0, listStyle: "none", display: "flex", flexDirection: "column", gap: 7 }}>
                     <Check>One-time account number for this payment</Check>
                     <Check>Use the reference so we can match it</Check>
-                    <Check>Confirms in seconds on {mk ? mk.bankRail : "the bank rail"}</Check>
+                    <Check>Confirms in seconds once the transfer lands</Check>
                   </ul>
                   {payError ? (
                     <p style={{ margin: 0, padding: "10px 12px", borderRadius: 9, background: C.badBg, color: C.bad, fontSize: 12, fontWeight: 600 }}>{payError}</p>
                   ) : null}
                   <button type="button"
-                    onClick={() => startPay({
-                      method: "bank",
-                      country: country || "NG",
-                      network_id: selectedProviderId || undefined,
-                    })}
+                    onClick={() => startPay({ method: "paybill" })}
                     disabled={paying}
                     style={{ padding: "14px 18px", borderRadius: 10, border: 0, background: C.accent, color: "#fff", fontSize: 14, fontWeight: 700, fontFamily: "inherit", cursor: paying ? "default" : "pointer", opacity: paying ? 0.6 : 1 }}>
                     {paying ? <><Spinner size={15} color="#fff" /> Preparing…</> : "Get transfer details · " + head.currency + " " + money(head.amount, head.currency)}
